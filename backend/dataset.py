@@ -131,4 +131,17 @@ def collect_balanced_samples(root_dir, max_per_class=None, seed=42):
 
     for ext in valid_exts:
         real_files.extend(glob.glob(os.path.join(root_dir, "real", ext)))
-        fake_files.extend(glob.glob(os.path
+        fake_files.extend(glob.glob(os.path.join(root_dir, "fake", ext)))
+
+    rng = random.Random(seed)
+    rng.shuffle(real_files)
+    rng.shuffle(fake_files)
+
+    # 다수 클래스 편향 방지를 위해 적은 쪽 클래스 개수에 맞춰 언더샘플링
+    limit = min(len(real_files), len(fake_files))
+    if max_per_class is not None:
+        limit = min(limit, max_per_class)
+
+    samples = [(p, 0) for p in real_files[:limit]] + [(p, 1) for p in fake_files[:limit]]
+    rng.shuffle(samples)
+    return samples
