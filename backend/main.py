@@ -319,4 +319,167 @@ def preprocess_image(image: Image.Image) -> tuple[torch.Tensor, torch.Tensor]:
     rgb_tensor = rgb_transform(image).unsqueeze(0).to(device)
 
     img_np = np.array(image)
-    dct_single = generate_dct_frequency_map
+    dct_single = generate_dct_frequency_map(img_np, target_size=(256, 256))
+    dct_tensor = dct_single.unsqueeze(0).to(device)
+
+    return rgb_tensor, dct_tensor
+
+
+def compute_calibrated_ensemble(
+    p_spatial: float, p_freq: float, p_dual: float
+) -> tuple[float, str]:
+    """
+    3종 모델 확률을 결합하여 최종 가짜 확률(%)과 보정 적용 사유를 반환합니다. [각주 6, 각주 7]
+    - 1단계: 가중 소프트 보팅(0.35 : 0.20 : 0.45)으로 기본 앙상블 점수 산출
+    - 2단계: 단일 모델 고신뢰 탐지 시 보조 모델 뒷받침 여부를 검증해 선택적 상향 보정(Boost) 수행
+    """
+    # [1단계] 기본 가중 평균 산출
+    base_score = (
+        p_spatial * ENSEMBLE_WEIGHTS["spatial"]
+        + p_freq * ENSEMBLE_WEIGHTS["frequency"]
+        + p_dual * ENSEMBLE_WEIGHTS["dual_stream"]
+    )
+
+    probs = [p_spatial, p_freq, p_dual]
+    max_prob = max(probs)
+    # 최고 점수를 낸 모델을 제외한 나머지 두 모델 중 더 높은 보조 점수 추출
+    sorted_probs = sorted(probs, reverse=True)
+    second_prob = sorted_probs[1]
+
+    # [2단계] 단일 고신뢰 보정 (High-Confidence Boost)
+    # 조건 A: 최고 확률 모델이 90%(HIGH_CONFIDENCE_THRESHOLD) 이상으로 강한 이상 징후를 감지함
+    # 조건 B: 두 번째 모델도 최소 10%(MIN_SUPPORT_PROB) 이상의 의심 신호를 보임 (단독 JPEG 오탐 필터링)
+    if max_prob >= HIGH_CONFIDENCE_THRESHOLD and second_prob >= MIN_SUPPORT_PROB:
+        # 최고 탐지 점수(65%)와 기본 가중 평균(35%)을 블렌딩하여 평균 희석 현상 방지
+        calibrated_score = (max_prob * 0.65) + (base_score * 0.35)
+        strategy = "high_confidence_boost"
+    else:
+        calibrated_score = base_score
+        strategy = "weighted_soft_voting"
+
+    return round(calibrated_score * 100.0, 2), strategy
+
+
+# ==============================================================================
+# [4] REST API 엔드포인트 및 프론트엔드 정적 파일 서빙 [각주 8]
+# ==============================================================================
+@app.get("/api/health")
+def health_check():
+    """서버 가동 상태, 아키텍처 출처, 가중치 로드 및 앙상블 보정 설정을 반환합니다."""
+    return {
+        "status": "online",
+        "service": "Deep-catch Backend API",
+        "device": str(device),
+        "model_source": MODEL_SOURCE,
+        "preprocess_source": PREPROCESS_SOURCE,
+        "weights_loaded": WEIGHTS_STATUS,
+        "ensemble_weights": ENSEMBLE_WEIGHTS,
+        "decision_threshold": DECISION_THRESHOLD,
+    }
+
+
+@app.post("/api/predict")
+async def predict_deepfake(file: UploadFile = File(...)):
+    """업로드된 이미지를 3종 AI 모델로 앙상블 추론하고 보정된 판별 결과를 반환합니다."""
+    if not file.content_type or not file.content_type.startswith("image/"):
+        raise HTTPException(
+            status_code=400, detail="이미지 파일(JPG, PNG, WEBP)만 업로드할 수 있습니다."
+        )
+
+    try:
+        raw_bytes = await file.read()
+        image = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    except Exception:
+        raise HTTPException(
+            status_code=400, detail="이미지 파일을 읽을 수 없습니다. 파일 손상 여부를 확인하세요."
+        )
+
+    rgb_tensor, dct_tensor = preprocess_image(image)
+
+    with torch.no_grad():
+        p_spatial = F.softmax(spatial_model(rgb_tensor), dim=1)[0][FAKE_CLASS_INDEX].item()
+        p_freq = F.softmax(freq_model(dct_tensor), dim=1)[0][FAKE_CLASS_INDEX].item()
+        p_dual = F.softmax(dual_model(rgb_tensor, dct_tensor), dim=1)[0][FAKE_CLASS_INDEX].item()
+
+    spatial_pct = round(p_spatial * 100.0, 2)
+    freq_pct = round(p_freq * 100.0, 2)
+    dual_pct = round(p_dual * 100.0, 2)
+
+    # 보정된 앙상블 확률 및 판정 전략 계산
+    ensemble_prob, voting_strategy = compute_calibrated_ensemble(
+        p_spatial, p_freq, p_dual
+    )
+    is_fake = bool(ensemble_prob >= DECISION_THRESHOLD)
+    prediction = "FAKE (가짜)" if is_fake else "REAL (진짜)"
+    safe_filename = file.filename or "uploaded_image.png"
+
+    save_result_to_db(safe_filename, prediction, ensemble_prob, db_path=DB_PATH)
+
+    return {
+        "filename": safe_filename,
+        "prediction": prediction,
+        "is_fake": is_fake,
+        "fake_probability": ensemble_prob,
+        "voting_strategy": voting_strategy,
+        "spatial_probability": spatial_pct,
+        "frequency_probability": freq_pct,
+        "dual_probability": dual_pct,
+        "details": {
+            "spatial": spatial_pct,
+            "frequency": freq_pct,
+            "dual_stream": dual_pct,
+        },
+    }
+
+
+@app.get("/api/logs")
+def get_detection_logs(limit: int = 10):
+    """SQLite에서 최근 탐지 이력을 최신순(id DESC)으로 조회해 전달합니다."""
+    init_db(DB_PATH)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        cursor = conn.cursor()
+        rows = cursor.execute(
+            """
+            SELECT id, filename, prediction, fake_probability, created_at
+            FROM detection_logs
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+@app.get("/", response_class=HTMLResponse)
+def serve_index():
+    """루트 경로(/) 접속 시 프론트엔드 메인 화면(index.html)을 서빙합니다."""
+    index_path = os.path.join(FRONTEND_DIR, "index.html")
+    if os.path.exists(index_path):
+        return FileResponse(index_path, media_type="text/html; charset=utf-8")
+    return HTMLResponse(
+        "<h3>Deep-catch Backend Running</h3><p>index.html 파일을 찾을 수 없습니다.</p>"
+    )
+
+
+@app.get("/style.css")
+def serve_css():
+    css_path = os.path.join(FRONTEND_DIR, "style.css")
+    if os.path.exists(css_path):
+        return FileResponse(css_path, media_type="text/css; charset=utf-8")
+    raise HTTPException(status_code=404, detail="style.css not found")
+
+
+@app.get("/app.js")
+def serve_js():
+    js_path = os.path.join(FRONTEND_DIR, "app.js")
+    if os.path.exists(js_path):
+        return FileResponse(js_path, media_type="application/javascript; charset=utf-8")
+    raise HTTPException(status_code=404, detail="app.js not found")
+
+
+if __name__ == "__main__":
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
