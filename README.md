@@ -119,7 +119,7 @@ cd Deep-catch
 python backend/setup_env.py
 ```
 
-**주요 의존성 패키지:** `torch`, `torchvision`, `opencv-python`, `numpy`, `scipy`, `Pillow`, `fastapi`, `uvicorn`, `python-multipart`, `streamlit`, `pandas`
+**주요 의존성 패키지:** `torch`, `torchvision`, `opencv-python`, `numpy`, `scipy`, `Pillow`, `fastapi`, `uvicorn`, `python-multipart`, `pandas`
 
 ---
 
@@ -190,4 +190,3 @@ cd /workspaces/Deep-catch/backend && python3 -m uvicorn main:app --host 0.0.0.0 
 ### 확장 학습용 추천 데이터셋 (Recommended Datasets)
 - **얼굴 딥페이크 탐지**: [FaceForensics++](https://github.com/ondyari/FaceForensics), [Celeb-DF (v2)](https://github.com/yuezunli/celeb-deepfakeforensics), [DFDC](https://www.kaggle.com/c/deepfake-detection-challenge/data)
 - **최신 생성 AI 탐지**: [GenImage](https://github.com/GenImage-Dataset/GenImage), [Artifacts Dataset](https://www.kaggle.com/datasets/kazanova/artifacts-dataset)
-~~~~[cite: 1, 2, 3]
