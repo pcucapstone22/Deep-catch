@@ -1,5 +1,6 @@
 import io
 import os
+import sys
 import sqlite3
 import cv2
 import numpy as np
@@ -38,14 +39,18 @@ DECISION_THRESHOLD = 45.0         # 최종 FAKE / REAL 판별 임계값 (%)
 # ==============================================================================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))      # 현재 실행 중인 main.py의 절대 경로
 PARENT_DIR = os.path.dirname(BASE_DIR)                     # 프로젝트 상위 루트 경로
+if PARENT_DIR not in sys.path:
+    sys.path.insert(0, PARENT_DIR)                         # 루트 경로의 dataset.py 임포트 지원
+
 DB_PATH = os.path.join(BASE_DIR, "deepfake_detector.db")   # 탐지 이력 저장용 SQLite 파일 경로
 MODEL_DIR = os.path.join(BASE_DIR, "saved_models")         # 학습된 .pth 가중치 파일 기본 디렉토리
+ROOT_MODEL_DIR = os.path.join(PARENT_DIR, "saved_models")  # 루트 기준 학습 시 생성되는 가중치 디렉토리
 
 
 def _resolve_frontend_dir() -> str:
     """
     index.html, style.css, app.js가 위치한 프론트엔드 폴더를 자동 탐색합니다.
-    - 단일 폴더 배포 환경과 backend/·frontend/ 분리 구조를 모두 지원합니다.
+- 단일 폴더 배포 환경과 backend/·frontend/ 분리 구조를 모두 지원합니다.
     """
     frontend_sibling = os.path.join(PARENT_DIR, "frontend")
     for candidate in (BASE_DIR, frontend_sibling, PARENT_DIR):
@@ -78,7 +83,6 @@ def init_db(db_path: str = DB_PATH) -> None:
         )
         conn.commit()
     finally:
-        # 예외 발생 여부와 무관하게 SQLite 파일 잠금(Lock)을 안전하게 해제
         conn.close()
 
 
@@ -110,7 +114,6 @@ def save_result_to_db(
 # ==============================================================================
 # [2] 학습 원본 전처리(dataset.py) 및 모델(composite_detector_models.py) 연동 [각주 3]
 # ==============================================================================
-# 1) dataset.py의 generate_dct_frequency_map 우선 임포트
 try:
     from dataset import generate_dct_frequency_map
     PREPROCESS_SOURCE = "dataset.py (학습 원본 DCT 전처리 연동)"
@@ -139,7 +142,6 @@ except ImportError:
         return torch.tensor(dct_norm, dtype=torch.float32).unsqueeze(0)
 
 
-# 2) composite_detector_models.py 우선 임포트
 try:
     from composite_detector_models import (
         SpatialCNNDetector,
@@ -258,8 +260,8 @@ dual_model = DualStreamDeepfakeDetector(num_classes=2).to(device)
 
 
 def load_weights_safely(model: nn.Module, filenames: list[str]) -> bool:
-    """saved_models, 현재 폴더, 상위 폴더 순으로 .pth 가중치를 탐색해 로드합니다."""
-    search_dirs = [MODEL_DIR, BASE_DIR, PARENT_DIR]
+    """backend/saved_models, 루트 saved_models, 현재 폴더, 상위 폴더 순으로 .pth 가중치를 탐색해 로드합니다."""
+    search_dirs = [MODEL_DIR, ROOT_MODEL_DIR, BASE_DIR, PARENT_DIR]
     for filename in filenames:
         for folder in search_dirs:
             path = os.path.join(folder, filename)
@@ -300,7 +302,6 @@ print(
     f"[시스템] 모델: {MODEL_SOURCE} | 전처리: {PREPROCESS_SOURCE} | 가중치: {WEIGHTS_STATUS}"
 )
 
-# 추론 시 Dropout 비활성화 및 BatchNorm 러닝 통계량 고정을 위해 평가 모드(.eval()) 전환
 spatial_model.eval()
 freq_model.eval()
 dual_model.eval()
@@ -330,10 +331,9 @@ def compute_calibrated_ensemble(
 ) -> tuple[float, str]:
     """
     3종 모델 확률을 결합하여 최종 가짜 확률(%)과 보정 적용 사유를 반환합니다. [각주 6, 각주 7]
-    - 1단계: 가중 소프트 보팅(0.35 : 0.20 : 0.45)으로 기본 앙상블 점수 산출
-    - 2단계: 단일 모델 고신뢰 탐지 시 보조 모델 뒷받침 여부를 검증해 선택적 상향 보정(Boost) 수행
+- 1단계: 가중 소프트 보팅(0.35 : 0.20 : 0.45)으로 기본 앙상블 점수 산출
+- 2단계: 단일 모델 고신뢰 탐지 시 보조 모델 뒷받침 여부를 검증해 선택적 상향 보정(Boost) 수행
     """
-    # [1단계] 기본 가중 평균 산출
     base_score = (
         p_spatial * ENSEMBLE_WEIGHTS["spatial"]
         + p_freq * ENSEMBLE_WEIGHTS["frequency"]
@@ -342,15 +342,10 @@ def compute_calibrated_ensemble(
 
     probs = [p_spatial, p_freq, p_dual]
     max_prob = max(probs)
-    # 최고 점수를 낸 모델을 제외한 나머지 두 모델 중 더 높은 보조 점수 추출
     sorted_probs = sorted(probs, reverse=True)
     second_prob = sorted_probs[1]
 
-    # [2단계] 단일 고신뢰 보정 (High-Confidence Boost)
-    # 조건 A: 최고 확률 모델이 90%(HIGH_CONFIDENCE_THRESHOLD) 이상으로 강한 이상 징후를 감지함
-    # 조건 B: 두 번째 모델도 최소 10%(MIN_SUPPORT_PROB) 이상의 의심 신호를 보임 (단독 JPEG 오탐 필터링)
     if max_prob >= HIGH_CONFIDENCE_THRESHOLD and second_prob >= MIN_SUPPORT_PROB:
-        # 최고 탐지 점수(65%)와 기본 가중 평균(35%)을 블렌딩하여 평균 희석 현상 방지
         calibrated_score = (max_prob * 0.65) + (base_score * 0.35)
         strategy = "high_confidence_boost"
     else:
@@ -405,7 +400,6 @@ async def predict_deepfake(file: UploadFile = File(...)):
     freq_pct = round(p_freq * 100.0, 2)
     dual_pct = round(p_dual * 100.0, 2)
 
-    # 보정된 앙상블 확률 및 판정 전략 계산
     ensemble_prob, voting_strategy = compute_calibrated_ensemble(
         p_spatial, p_freq, p_dual
     )
